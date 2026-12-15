@@ -1,0 +1,937 @@
+{
+  "datasets": [
+    {
+      "name": "policy_performance",
+      "displayName": "Current Policy Performance",
+      "queryLines": [
+        "WITH claim_totals AS (\n",
+        "  SELECT policy_no, SUM(incurred_amount_inr) AS incurred_amount_inr, COUNT(*) AS claim_count\n",
+        "  FROM kavach_exam.gold.claims GROUP BY policy_no\n",
+        ")\n",
+        "SELECT p.policy_no, b.zone, p.product, p.channel, p.premium_inr,\n",
+        "       COALESCE(c.incurred_amount_inr, 0) AS incurred_amount_inr,\n",
+        "       COALESCE(c.claim_count, 0) AS claim_count\n",
+        "FROM kavach_exam.gold.policy_history p\n",
+        "JOIN kavach_exam.gold.branches b ON p.branch_code = b.branch_code\n",
+        "LEFT JOIN claim_totals c ON p.policy_no = c.policy_no\n",
+        "WHERE p.is_current"
+      ]
+    },
+    {
+      "name": "claim_performance",
+      "displayName": "Claim Performance",
+      "queryLines": [
+        "SELECT claim_no, policy_no, policy_zone AS zone, policy_product AS product,\n",
+        "       policy_channel AS channel, intimation_date, loss_date, loss_type, loss_city, status,\n",
+        "       approved_amount_inr, settled_amount_inr, incurred_amount_inr, latest_estimate_total_inr,\n",
+        "       policy_in_force_on_loss_date,\n",
+        "       CASE WHEN status = 'Settled' THEN intimation_to_settlement_days END AS settlement_days\n",
+        "FROM kavach_exam.gold.claims"
+      ]
+    },
+    {
+      "name": "invalid_force_claims",
+      "displayName": "Approved or Settled Outside Policy Force",
+      "queryLines": [
+        "SELECT claim_no, policy_no, status, loss_date, policy_zone AS zone, policy_product AS product,\n",
+        "       policy_channel AS channel, DATE_TRUNC('MONTH', intimation_date) AS intimation_month\n",
+        "FROM kavach_exam.gold.claims\n",
+        "WHERE status IN ('Approved', 'Settled') AND policy_in_force_on_loss_date = FALSE"
+      ]
+    },
+    {
+      "name": "garage_ranking",
+      "displayName": "Garage Estimate-to-Approved Ranking",
+      "queryLines": [
+        "WITH eligible AS (\n",
+        "  SELECT claim_no, garage_id, 100.0 * latest_estimate_total_inr / approved_amount_inr AS estimate_to_approved_pct\n",
+        "  FROM kavach_exam.gold.claims\n",
+        "  WHERE status IN ('Approved', 'Settled')\n",
+        "    AND latest_estimate_total_inr IS NOT NULL\n",
+        "    AND approved_amount_inr IS NOT NULL AND approved_amount_inr > 0\n",
+        "), ranked AS (\n",
+        "  SELECT c.garage_id, g.garage_name, AVG(c.estimate_to_approved_pct) AS avg_estimate_to_approved_pct,\n",
+        "         COUNT(*) AS qualifying_claims\n",
+        "  FROM eligible c JOIN kavach_exam.gold.garages g ON c.garage_id = g.garage_id\n",
+        "  GROUP BY c.garage_id, g.garage_name HAVING COUNT(*) >= 5\n",
+        ")\n",
+        "SELECT garage_id, garage_name, avg_estimate_to_approved_pct, qualifying_claims,\n",
+        "       ROW_NUMBER() OVER (ORDER BY avg_estimate_to_approved_pct DESC, garage_id) AS ratio_rank\n",
+        "FROM ranked ORDER BY avg_estimate_to_approved_pct DESC, garage_id LIMIT 5"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "claims_performance",
+      "displayName": "Claims Performance",
+      "layout": [
+        {
+          "widget": {
+            "name": "loss_ratio_zone",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "zone",
+                      "expression": "`zone`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "100.0 * SUM(`incurred_amount_inr`) / NULLIF(SUM(`premium_inr`), 0)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Loss Ratio by Zone",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "zone",
+                  "displayName": "Zone",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Loss Ratio (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "loss_ratio_product",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "100.0 * SUM(`incurred_amount_inr`) / NULLIF(SUM(`premium_inr`), 0)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Loss Ratio by Product",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "product",
+                  "displayName": "Product",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Loss Ratio (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "loss_ratio_channel",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "channel",
+                      "expression": "`channel`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "100.0 * SUM(`incurred_amount_inr`) / NULLIF(SUM(`premium_inr`), 0)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Loss Ratio by Channel",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "channel",
+                  "displayName": "Channel",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Loss Ratio (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 0,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "claim_frequency_channel",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "channel",
+                      "expression": "`channel`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "100.0 * SUM(`claim_count`) / COUNT(*)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Claim Frequency by Channel",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "channel",
+                  "displayName": "Channel",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Claim Frequency (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "claim_frequency_product",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "100.0 * SUM(`claim_count`) / COUNT(*)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Claim Frequency by Product",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "product",
+                  "displayName": "Product",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Claim Frequency (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "invalid_force_count",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "invalid_force_claims",
+                  "fields": [
+                    {
+                      "name": "claims",
+                      "expression": "COUNT(*)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Approved or Settled Despite Policy Not in Force",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "claims",
+                  "displayName": "Claims"
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 5,
+            "width": 4,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "monthly_claims_loss_type",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "claim_performance",
+                  "fields": [
+                    {
+                      "name": "intimation_month",
+                      "expression": "DATE_TRUNC('MONTH', `intimation_date`)"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "COUNT(*)"
+                    },
+                    {
+                      "name": "loss_type",
+                      "expression": "`loss_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Claims Intimated per Month by Loss Type",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "intimation_month",
+                  "displayName": "Intimation Month",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Claims",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "color": {
+                  "fieldName": "loss_type",
+                  "displayName": "loss_type",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 10,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "median_settlement_days",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "claim_performance",
+                  "fields": [
+                    {
+                      "name": "loss_type",
+                      "expression": "`loss_type`"
+                    },
+                    {
+                      "name": "measure",
+                      "expression": "MEDIAN(`settlement_days`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Median Intimation-to-Settlement Days by Loss Type",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "loss_type",
+                  "displayName": "Loss Type",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fieldName": "measure",
+                  "displayName": "Median Days",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 10,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "invalid_force_claims",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "invalid_force_claims",
+                  "fields": [
+                    {
+                      "name": "claim_no",
+                      "expression": "`claim_no`"
+                    },
+                    {
+                      "name": "policy_no",
+                      "expression": "`policy_no`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "loss_date",
+                      "expression": "`loss_date`"
+                    },
+                    {
+                      "name": "zone",
+                      "expression": "`zone`"
+                    },
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    },
+                    {
+                      "name": "channel",
+                      "expression": "`channel`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Approved or Settled Claims When Policy Not in Force",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "claim_no",
+                    "displayName": "Claim"
+                  },
+                  {
+                    "fieldName": "policy_no",
+                    "displayName": "Policy"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status"
+                  },
+                  {
+                    "fieldName": "loss_date",
+                    "displayName": "Loss Date"
+                  },
+                  {
+                    "fieldName": "zone",
+                    "displayName": "Zone"
+                  },
+                  {
+                    "fieldName": "product",
+                    "displayName": "Product"
+                  },
+                  {
+                    "fieldName": "channel",
+                    "displayName": "Channel"
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column",
+                    "field": {
+                      "index": 0
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 16,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "garage_avg_ratio",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "garage_ranking",
+                  "fields": [
+                    {
+                      "name": "ratio_rank",
+                      "expression": "`ratio_rank`"
+                    },
+                    {
+                      "name": "garage_id",
+                      "expression": "`garage_id`"
+                    },
+                    {
+                      "name": "garage_name",
+                      "expression": "`garage_name`"
+                    },
+                    {
+                      "name": "avg_estimate_to_approved_pct",
+                      "expression": "`avg_estimate_to_approved_pct`"
+                    },
+                    {
+                      "name": "qualifying_claims",
+                      "expression": "`qualifying_claims`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Top Five Garages: Average Estimate-to-Approved Ratio",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "ratio_rank",
+                    "displayName": "Rank"
+                  },
+                  {
+                    "fieldName": "garage_id",
+                    "displayName": "Garage ID"
+                  },
+                  {
+                    "fieldName": "garage_name",
+                    "displayName": "Garage"
+                  },
+                  {
+                    "fieldName": "avg_estimate_to_approved_pct",
+                    "displayName": "Avg Estimate-to-Approved (%)"
+                  },
+                  {
+                    "fieldName": "qualifying_claims",
+                    "displayName": "Qualifying Claims"
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column",
+                    "field": {
+                      "index": 0
+                    }
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 16,
+            "width": 6,
+            "height": 6
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "global_filters",
+      "displayName": "Global Filters",
+      "layout": [
+        {
+          "widget": {
+            "name": "zone_filter",
+            "queries": [
+              {
+                "name": "policy_zone",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "zone",
+                      "expression": "`zone`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "claim_zone",
+                "query": {
+                  "datasetName": "claim_performance",
+                  "fields": [
+                    {
+                      "name": "zone",
+                      "expression": "`zone`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "invalid_zone",
+                "query": {
+                  "datasetName": "invalid_force_claims",
+                  "fields": [
+                    {
+                      "name": "zone",
+                      "expression": "`zone`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Zone",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "zone",
+                    "queryName": "policy_zone"
+                  },
+                  {
+                    "fieldName": "zone",
+                    "queryName": "claim_zone"
+                  },
+                  {
+                    "fieldName": "zone",
+                    "queryName": "invalid_zone"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "product_filter",
+            "queries": [
+              {
+                "name": "policy_product",
+                "query": {
+                  "datasetName": "policy_performance",
+                  "fields": [
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "claim_product",
+                "query": {
+                  "datasetName": "claim_performance",
+                  "fields": [
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "invalid_product",
+                "query": {
+                  "datasetName": "invalid_force_claims",
+                  "fields": [
+                    {
+                      "name": "product",
+                      "expression": "`product`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Product",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "product",
+                    "queryName": "policy_product"
+                  },
+                  {
+                    "fieldName": "product",
+                    "queryName": "claim_product"
+                  },
+                  {
+                    "fieldName": "product",
+                    "queryName": "invalid_product"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 1,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "month_filter",
+            "queries": [
+              {
+                "name": "claim_month",
+                "query": {
+                  "datasetName": "claim_performance",
+                  "fields": [
+                    {
+                      "name": "intimation_month",
+                      "expression": "DATE_TRUNC('MONTH', `intimation_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "invalid_month",
+                "query": {
+                  "datasetName": "invalid_force_claims",
+                  "fields": [
+                    {
+                      "name": "intimation_month",
+                      "expression": "`intimation_month`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Month of Intimation",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "intimation_month",
+                    "queryName": "claim_month"
+                  },
+                  {
+                    "fieldName": "intimation_month",
+                    "queryName": "invalid_month"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 0,
+            "width": 1,
+            "height": 2
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS"
+    }
+  ],
+  "uiSettings": {
+    "genieSpace": {
+      "overrideId": "01f1f8b8920d1311af56c22f9b669b28",
+      "enablementMode": "ENABLED"
+    }
+  }
+}

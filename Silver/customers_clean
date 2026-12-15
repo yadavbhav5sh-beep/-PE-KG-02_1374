@@ -1,0 +1,221 @@
+from datetime import datetime
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+
+SILVER_TABLE = "kavach_exam.silver.customers"
+QUARANTINE_TABLE = "kavach_exam.quarantine.customers"
+AUDIT_TABLE = "kavach_exam.silver.customer_dq_audit"
+CUTOFF_DATE = F.to_date(F.lit("2026-11-30"))
+MIN_DOB = F.to_date(F.lit("1900-01-01"))
+
+
+def _rule_flag(condition, rule):
+    return F.when(condition, F.concat(F.lit(rule), F.lit("; "))).otherwise(F.lit(""))
+
+
+def standardize_customers(df):
+    """Standardize values without discarding records or applying referential integrity."""
+    raw_dob = F.trim(F.col("date_of_birth").cast("string"))
+    dob = F.coalesce(
+        F.when(raw_dob.rlike(r"^\d{4}-\d{2}-\d{2}$"), F.to_date(raw_dob, "yyyy-MM-dd")),
+        F.when(raw_dob.rlike(r"^\d{2}\.\d{2}\.\d{4}$"), F.to_date(raw_dob, "dd.MM.yyyy")),
+        F.when(raw_dob.rlike(r"^\d{2}/\d{2}/\d{4}$"), F.to_date(raw_dob, "dd/MM/yyyy")),
+        F.when(raw_dob.rlike(r"^[0-9]{1,2}-[A-Za-z]{3}-\d{4}$"), F.to_date(raw_dob, "dd-MMM-yyyy")),
+    )
+    raw_mobile = F.regexp_replace(F.col("contact.mobile").cast("string"), r"[^0-9]", "")
+    normalized_mobile = (
+        F.when(
+            (F.length(raw_mobile) == 11) & (raw_mobile.substr(1, 1) == "0"),
+            F.substring(raw_mobile, 2, 10),
+        )
+        .when(
+            (F.length(raw_mobile) == 12) & (raw_mobile.substr(1, 2) == "91"),
+            F.substring(raw_mobile, 3, 10),
+        )
+        .when(F.length(raw_mobile) == 10, raw_mobile)
+    )
+    mobile = F.when(normalized_mobile.rlike(r"^[6-9][0-9]{9}$"), normalized_mobile).cast("string")
+    raw_email = F.lower(F.trim(F.col("contact.email").cast("string")))
+    email = F.when(
+        raw_email.rlike(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"), raw_email
+    ).cast("string")
+    # The temporary contact struct retains the standardized email while retaining mobile.
+    raw_pin = F.regexp_replace(F.col("address.pincode").cast("string"), r"\s", "")
+    pincode = F.when(raw_pin.rlike(r"^[0-9]{6}$"), raw_pin).cast("string")
+    raw_name = F.trim(F.col("full_name").cast("string"))
+    name = F.when(raw_name != "", F.initcap(F.regexp_replace(raw_name, r"\s+", " "))).cast("string")
+
+    return df.withColumns({
+        "customer_id": F.upper(F.trim(F.col("customer_id").cast("string"))),
+        "full_name": name,
+        "email": email,
+        "phone": mobile,
+        "city": F.col("address.city"),
+        "address_line1": F.col("address.line1"),
+        "pincode": pincode,
+        "state": F.col("address.state"),
+        "date_of_birth": dob,
+        "_raw_dob": raw_dob,
+        "_raw_mobile": F.col("contact.mobile").cast("string"),
+        "_raw_email": F.col("contact.email").cast("string"),
+        "_raw_pincode": F.col("address.pincode").cast("string"),
+        "_raw_name": F.col("full_name").cast("string"),
+    }).withColumn(
+        "_source_updated_at",
+        F.when(
+            F.trim(F.col("updated_at").cast("string")).rlike(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$"),
+            F.to_timestamp(F.trim(F.col("updated_at").cast("string"))),
+        ),
+    )
+
+
+def quarantine_and_load_customers(spark, bronze_table="kavach_exam.bronze.customers"):
+    """Build the latest-version customer master and append quarantine/audit history."""
+    spark.sql("CREATE SCHEMA IF NOT EXISTS kavach_exam.silver")
+    spark.sql("CREATE SCHEMA IF NOT EXISTS kavach_exam.quarantine")
+
+    import os
+    run_id = os.environ.get("DELIVERY_RUN_ID", "customers-manual")
+    run_at = datetime.fromisoformat(os.environ.get("DELIVERY_RUN_AT", "1900-01-01 00:00:00"))
+    raw = spark.table(bronze_table)
+    raw = raw.withColumn("_raw_record", F.to_json(F.struct(*[F.col(c) for c in raw.columns])))
+    standardized = standardize_customers(raw)
+
+    # Corrupt JSON or an absent key cannot define a customer; all other errors are flagged.
+    invalid_id = F.col("customer_id").isNull() | (F.col("customer_id") == "")
+    rejected = (
+        standardized
+        .filter(F.col("_corrupt_record").isNotNull() | invalid_id)
+        .withColumn(
+            "_quarantine_reason",
+            F.concat_ws(
+                "; ",
+                F.when(F.col("_corrupt_record").isNotNull(), F.lit("SOURCE_JSON")),
+                F.when(
+                    F.col("_corrupt_record").isNull() & invalid_id,
+                    F.lit("CUSTOMER_ID"),
+                ),
+            ),
+        )
+        .withColumn("_source_file", F.coalesce(F.col("file_path"), F.lit("unknown")))
+        .withColumn("_run_id", F.lit(run_id))
+        .withColumn("_quarantined_at", F.lit(run_at))
+    )
+
+    valid_versions = standardized.filter(F.col("_corrupt_record").isNull() & ~invalid_id)
+    latest_window = Window.partitionBy("customer_id").orderBy(
+        F.coalesce(F.col("_source_updated_at"), F.col("ingested_at")).desc(),
+        F.col("ingested_at").desc(),
+        F.col("_raw_record").desc(),
+    )
+    ranked = valid_versions.withColumn("_version_rank", F.row_number().over(latest_window))
+    latest = ranked.filter(F.col("_version_rank") == 1)
+    superseded_count = raw.count() - rejected.count() - latest.count()
+
+    flagged = latest.withColumn(
+        "_quality_flags",
+        F.concat(
+            _rule_flag(F.col("_raw_name").isNull() | (F.col("full_name").isNull()), "FULL_NAME"),
+            _rule_flag(F.col("_raw_mobile").isNull() | (F.col("phone").isNull()), "MOBILE_NUMBER"),
+            _rule_flag(F.col("_raw_email").isNull() | (F.col("email").isNull()), "EMAIL_ADDRESS"),
+            _rule_flag(F.col("_raw_pincode").isNull() | (F.col("pincode").isNull()), "PIN_CODE"),
+            _rule_flag(
+                F.col("_raw_dob").isNull() | F.col("date_of_birth").isNull()
+                | (F.col("date_of_birth") < MIN_DOB)
+                | (F.col("date_of_birth") > F.add_months(CUTOFF_DATE, -216)),
+                "DATE_OF_BIRTH",
+            ),
+            _rule_flag(
+                F.col("_source_updated_at").isNull() & F.col("updated_at").isNotNull(), "UPDATED_AT"
+            ),
+        ),
+    ).withColumn("_quality_flags", F.trim(F.col("_quality_flags")))
+
+    flagged = flagged.withColumn(
+        "_quality_flags", F.nullif(F.col("_quality_flags"), F.lit(""))
+    )
+    # Unparseable, pre-1900, future, and under-18 DOB values must be left empty.
+    flagged = flagged.withColumn(
+        "date_of_birth",
+        F.when(
+            F.col("date_of_birth").isNull()
+            | (F.col("date_of_birth") < MIN_DOB)
+            | (F.col("date_of_birth") > F.add_months(CUTOFF_DATE, -216)),
+            F.lit(None).cast("date"),
+        ).otherwise(F.col("date_of_birth")),
+    )
+
+    # Silver is a compact valid-data projection; internal fields and quarantine lineage are not exposed.
+    silver = flagged.select(
+        "customer_id", "full_name", "email", "phone", "city", "address_line1", "pincode",
+        "state", "date_of_birth", "gender", "kyc_status", "updated_at",
+    )
+
+    rejected.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(QUARANTINE_TABLE)
+    silver.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(SILVER_TABLE)
+
+    # One audit row per rule per run; passed/flagged refer to the final master rows.
+    rules = {
+        "SOURCE_JSON": (F.col("_corrupt_record").isNull(), "Raw malformed/truncated JSON is quarantined."),
+        "CUSTOMER_ID": (F.col("customer_id").isNotNull(), "Missing customer ID is quarantined; no referential checks."),
+        "FULL_NAME": (F.col("full_name").isNotNull(), "Missing/unstandardizable name left empty and flagged."),
+        "MOBILE_NUMBER": (F.col("phone").isNotNull(), "Indian prefixes/spaces removed; invalid numbers left empty and flagged."),
+        "EMAIL_ADDRESS": (F.col("email").isNotNull(), "Trimmed/lowercased; invalid addresses left empty and flagged."),
+        "PIN_CODE": (F.col("pincode").isNotNull(), "Six-digit validation; other values left empty and flagged."),
+        "DATE_OF_BIRTH": (F.col("date_of_birth").isNotNull(), "Invalid dates and pre-1900/under-18 DOB left empty and flagged."),
+        "UPDATED_AT": (F.col("_source_updated_at").isNotNull(), "Invalid version timestamps use ingestion time and are flagged."),
+    }
+    audit_rows = []
+    silver_rows = silver.count()
+    for rule_name, (passed_expression, handling) in rules.items():
+        passed_count = silver.filter(passed_expression).count()
+        if rule_name == "SOURCE_JSON":
+            flagged_count = 0
+        elif rule_name == "CUSTOMER_ID":
+            flagged_count = 0
+        elif rule_name == "DATE_OF_BIRTH":
+            flagged_count = silver.filter(F.col("date_of_birth").isNull()).count()
+        elif rule_name == "UPDATED_AT":
+            flagged_count = silver.filter(
+                F.col("_source_updated_at").isNull()
+                & F.col("updated_at").isNotNull()
+            ).count()
+        else:
+            flagged_count = silver_rows - passed_count
+        rejected_count = rejected.filter(
+            F.col("_quarantine_reason").contains(rule_name)
+        ).count()
+        audit_rows.append((run_id, run_at, rule_name, handling, passed_count, flagged_count, rejected_count))
+
+    audit_df = spark.createDataFrame(
+        audit_rows,
+        "run_id string, run_at timestamp, rule string, handling string, passed_count long, flagged_count long, rejected_count long",
+    )
+    audit_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AUDIT_TABLE)
+
+    return {
+        "run_id": run_id,
+        "silver_count": silver_rows,
+        "quarantine_count": rejected.count(),
+        "flagged_count": silver.filter(F.col("_quality_flags").isNotNull()).count(),
+        "superseded_versions": superseded_count,
+    }
+
+
+# --- execute ---
+results = quarantine_and_load_customers(spark)
+print(results)
+print("Latest-run rule results (action = handling):")
+display(
+    spark.table(AUDIT_TABLE).filter(F.col("run_id") == results["run_id"])
+    .orderBy("rule")
+)
+print("Silver and quarantine row counts, plus current-run rejections by reason:")
+display(
+    spark.table(QUARANTINE_TABLE)
+    .filter(F.col("_run_id") == results["run_id"])
+    .groupBy("_quarantine_reason")
+    .count()
+    .orderBy(F.desc("count"))
+)
